@@ -14,6 +14,7 @@ import unittest
 
 VMTEST = Path(__file__).resolve().parents[1] / "vmtest"
 TOOLS = ("gcc", "cpio", "gzip", "ldd", "readelf", "file")
+RPM_TOOLS = ("rpmbuild", "rpm2cpio")
 
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in TOOLS), "requires vmtest build tools")
@@ -244,6 +245,57 @@ class VMTestTests(unittest.TestCase):
         _, root = self.run_vmtest(binary)
         self.assertEqual((root / "init").read_bytes(), binary.read_bytes())
         self.assertTrue(list(root.rglob("libc.so*")))
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in RPM_TOOLS), "requires RPM tools")
+    def test_rootfs_rpms_extract_into_loader_environment(self):
+        def make_rpm(name, files):
+            # files: {guest path: text content}; everything lands mode 755.
+            tree = self.directory / f"rpm-{name}"
+            (tree / "SPECS").mkdir(parents=True)
+            install, listed = [], []
+            for i, (path, content) in enumerate(files.items()):
+                source = tree / f"file{i}"
+                source.write_text(content)
+                install.append(f"mkdir -p $RPM_BUILD_ROOT/{Path(path).parent}")
+                install.append(f"install -m 755 {source} $RPM_BUILD_ROOT/{path}")
+                listed.append(f"/{path}")
+            (tree / "SPECS" / "test.spec").write_text(
+                f"Name: {name}\nVersion: 1\nRelease: 1\nSummary: t\nLicense: MIT\n"
+                "%description\nt\n%prep\n%build\n%install\n" + "\n".join(install) +
+                "\n\n%files\n" + "\n".join(listed) + "\n"
+            )
+            subprocess.run(["rpmbuild", "--define", f"_topdir {tree}", "-bb",
+                            str(tree / "SPECS" / "test.spec")],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            rpm, = (tree / "RPMS").rglob("*.rpm")
+            return rpm
+
+        # The second RPM overwrites a file of the first one and adds a
+        # QEMU binary for VMTEST_QEMU detection.
+        first = make_rpm("first", {"usr/bin/payload": "first\n", "usr/lib64/libfake.so.1": "lib\n"})
+        # The shebang keeps Fedora's brp script from stripping the
+        # executable bit, which VMTEST_QEMU detection relies on.
+        second = make_rpm("second", {"usr/bin/payload": "second\n",
+                                     "usr/libexec/qemu-kvm": "#!/bin/sh\n"})
+        rpms = self.directory / "rpms"
+        rpms.mkdir()
+        shutil.copy(second, rpms / "second.rpm")
+        source = self.directory / "test.c"
+        source.write_text("int main(void) { return 0; }\n")
+        result, root = self.run_vmtest(source, "--rootfs-rpm", first, "--rootfs-rpm-dir", rpms)
+        self.assertIn("extracting rootfs RPM", result.stdout)
+        # The directory RPM was appended after the explicit one, so it wins.
+        self.assertEqual((root / "usr/bin/payload").read_text(), "second\n")
+        self.assertTrue((root / "usr/lib64/libfake.so.1").is_file())
+        # The loader /init runs the test as /vmtest-test and exports the
+        # environment it collected from the extracted RPMs.
+        self.assertEqual((root / "init").read_bytes()[:4], b"\x7fELF")
+        self.assertEqual((root / "vmtest-test").read_bytes()[:4], b"\x7fELF")
+        env = (root / "vmtest-env").read_text()
+        self.assertIn("VMTEST_ROOTFS=/\n", env)
+        self.assertIn("LD_LIBRARY_PATH=", env)
+        self.assertIn("/usr/lib64", env)
+        self.assertIn("VMTEST_QEMU=/usr/libexec/qemu-kvm\n", env)
 
     @unittest.skipUnless(os.environ.get("VMTEST_KERNEL") and shutil.which("qemu-system-x86_64"),
                          "set VMTEST_KERNEL to boot a real VM")
