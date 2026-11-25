@@ -52,7 +52,16 @@ packed into the initramfs under the loader's own directory, where the
 guest loader looks without any ld.so.conf.
 
 Options:
-  -k, --kern PATH        kernel bzImage to boot (\$KERN)
+  -k, --kern PATH        kernel bzImage to boot (\$KERN); a directory
+                         holding vmlinuz, or lib/modules/*/vmlinuz, works
+                         too, and so does a kernel RPM file
+  -R, --rpm FILE         kernel RPM to boot, repeatable: kernel-core plus
+                         kernel-modules RPMs. The bzImage and the modules
+                         the guest /init loads are extracted from them;
+                         matching kernel-modules RPMs next to the first
+                         one are picked up when no module was given
+      --rpm-mod NAME     module to load from the RPMs, repeatable
+                         (defaults: kvm kvm-intel virtio_blk ext4)
   -o, --out FILE         console log (\$OUT, default <source>-log.txt)
   -t, --timeout SECS     kill QEMU after SECS seconds (default 90)
   -m, --mem MB           guest memory in MB (default 1024)
@@ -99,7 +108,8 @@ report their RESULT and power off. Shebang flags are replaced by -u
 (unbuffered output); use --python to select a virtualenv's interpreter.
 
 Requires bash, gcc, cpio, gzip, timeout and qemu-system-x86_64; for
---lib and dynamic binaries also ldd, readelf, ldconfig and realpath.
+--rpm also rpm2cpio and xz or zstd; for --lib and dynamic binaries also
+ldd, readelf, ldconfig and realpath.
 Python scripts additionally require Python 3.8 or later on the host.
 Uses KVM with -cpu host when /dev/kvm is writable, otherwise warns and
 falls back to TCG. The test must power the guest off by itself; the
@@ -116,6 +126,8 @@ die() {
 set_defaults() {
   KERN=${KERN:-}
   OUT=${OUT:-}
+  RPMS=()
+  RPM_MODS=()
   TIMEOUT=90
   MEM=1024
   CPUS=2
@@ -138,6 +150,8 @@ parse_args() {
   while (($#)); do
     case $1 in
       -k|--kern) (($# >= 2)) || die "option $1 needs a value"; KERN=$2; shift 2 ;;
+      -R|--rpm) (($# >= 2)) || die "option $1 needs a value"; RPMS+=("$2"); shift 2 ;;
+      --rpm-mod) (($# >= 2)) || die "option $1 needs a value"; RPM_MODS+=("$2"); shift 2 ;;
       -o|--out) (($# >= 2)) || die "option $1 needs a value"; OUT=$2; shift 2 ;;
       -t|--timeout) (($# >= 2)) || die "option $1 needs a value"; TIMEOUT=$2; shift 2 ;;
       -m|--mem) (($# >= 2)) || die "option $1 needs a value"; MEM=$2; shift 2 ;;
@@ -169,8 +183,28 @@ check_args() {
   for s in "${SRCS[@]}"; do
     [[ -f $s ]] || die "no such file: $s"
   done
-  [[ -n $KERN ]] || die "no kernel: pass --kern PATH or set KERN"
-  [[ -r $KERN ]] || die "cannot read kernel: $KERN"
+  # A kernel RPM in --kern is just another way of giving an RPM.
+  if [[ -n $KERN && $KERN == *.rpm ]]; then
+    RPMS+=("$KERN")
+    KERN=
+  fi
+  ((${#RPMS[@]})) || [[ -n $KERN ]] || die "no kernel: pass --kern PATH or --rpm FILE, or set KERN"
+  for r in "${RPMS[@]}"; do
+    [[ -f $r ]] || die "no such RPM: $r"
+  done
+  if [[ -n $KERN ]]; then
+    if [[ -d $KERN ]]; then
+      # A directory holding vmlinuz, or an extracted RPM tree.
+      if [[ -r $KERN/vmlinuz ]]; then
+        KERN=$KERN/vmlinuz
+      else
+        ks=("$KERN"/lib/modules/*/vmlinuz)
+        ((${#ks[@]} == 1)) && [[ -r ${ks[0]} ]] || die "no vmlinuz in directory: $KERN"
+        KERN=${ks[0]}
+      fi
+    fi
+    [[ -r $KERN ]] || die "cannot read kernel: $KERN"
+  fi
   [[ $TIMEOUT =~ ^[0-9]+$ ]] || die "--timeout wants a number: $TIMEOUT"
   [[ $MEM =~ ^[0-9]+$ ]] || die "--mem wants a number: $MEM"
   [[ $CPUS =~ ^[0-9]+$ ]] || die "--cpus wants a number: $CPUS"
@@ -483,7 +517,7 @@ if [[ -n ${SRCS[0]:-} && -f ${SRCS[0]}.vmtest ]]; then
       continue
     fi
     case $a in
-      -k|--kern|-o|--out) dropnext=1 ;;
+      -k|--kern|-R|--rpm|-o|--out) dropnext=1 ;;
       *) filt+=("$a") ;;
     esac
   done
@@ -701,6 +735,212 @@ if [[ -n $QEMU_BIN ]]; then
   fi
   ((qdata)) || echo "$PROG: warning: no QEMU data files found" >&2
   echo "$PROG: packed $qdata QEMU data directories under /usr/share/"
+fi
+
+# Kernel RPM support: extract the RPMs, pick the bzImage and the module
+# dependency closure out of them, and turn /init into a small loader that
+# mounts the basics, loads the modules and runs the test. The test built
+# above moves aside to /vmtest-test for that.
+if ((${#RPMS[@]})); then
+  xdir=$work/rpm
+  mkdir -p "$xdir"
+  for r in "${RPMS[@]}"; do
+    echo "$PROG: extracting ${r##*/}"
+    (cd "$xdir" && rpm2cpio "$r" | cpio -id --quiet) || die "failed to extract: $r"
+  done
+
+  # A kernel-core RPM alone ships no modules: pull the matching module
+  # RPMs from the same directory, so a single --rpm is enough.
+  if ! find "$xdir/lib/modules" -name '*.ko*' -print -quit 2>/dev/null | grep -q .; then
+    r=${RPMS[0]}
+    nvr=${r##*/}
+    [[ $nvr == kernel-core-* ]] || die "no modules in the RPMs: pass kernel-modules RPMs too"
+    nvr=${nvr#kernel-core-}
+    nvr=${nvr%.rpm}
+    d=${r%/*}
+    for extra in kernel-modules-core-$nvr.rpm kernel-modules-$nvr.rpm; do
+      if [[ -f $d/$extra ]]; then
+        echo "$PROG: extracting $extra"
+        (cd "$xdir" && rpm2cpio "$d/$extra" | cpio -id --quiet) || die "failed to extract: $extra"
+      fi
+    done
+  fi
+
+  [[ -d $xdir/lib/modules ]] || die "no lib/modules in the RPMs: not a kernel RPM?"
+  ks=("$xdir"/lib/modules/*)
+  ((${#ks[@]} == 1)) && [[ -d ${ks[0]} ]] || die "expected one kernel version under lib/modules"
+  KVER=${ks[0]##*/}
+  moddir=$xdir/lib/modules/$KVER
+  bz=
+  for c in "$moddir/vmlinuz" "$xdir/boot/vmlinuz-$KVER"; do
+    if [[ -r $c ]]; then
+      bz=$c
+      break
+    fi
+  done
+  [[ -n $bz ]] || die "no bzImage (vmlinuz) for $KVER in the RPMs"
+  KERN=$bz
+  echo "$PROG: kernel $KVER from the RPMs, bzImage $KERN"
+
+  # init_module(2) wants raw ELF module data, so whatever compression
+  # CONFIG_MODULE_COMPRESS picked is undone on the host while packing.
+  compress=none
+  if [[ -f $moddir/config ]]; then
+    for c in XZ GZIP ZSTD; do
+      if grep -q "^CONFIG_MODULE_COMPRESS_$c=y" "$moddir/config"; then
+        compress=${c,,}
+      fi
+    done
+  fi
+
+  if [[ ! -f $moddir/modules.dep ]]; then
+    command -v depmod >/dev/null || die "no modules.dep in the RPMs and no depmod on the host"
+    depmod -b "$xdir" "$KVER" || die "depmod failed for $KVER"
+  fi
+
+  # Map module names to their paths and dependencies from modules.dep.
+  declare -A mod_path=() mod_deps=()
+  while IFS=: read -r mpath mdeps; do
+    mname=${mpath##*/}
+    mname=${mname%.ko*}
+    mod_path[${mname//-/_}]=$mpath
+    mod_deps[${mname//-/_}]=$mdeps
+  done < "$moddir/modules.dep"
+
+  # Walk the dependency closure of a module, dependencies first.
+  declare -A mod_seen=()
+  mod_order=()
+  resolve_mod() {
+    local name=$1 d dn
+    [[ -z ${mod_seen[$name]+x} ]] || return 0
+    mod_seen[$name]=1
+    if [[ -z ${mod_path[$name]+x} ]]; then
+      echo "$PROG: warning: module $name is not in the RPMs (built in?)" >&2
+      return 0
+    fi
+    for d in ${mod_deps[$name]}; do
+      dn=${d##*/}
+      dn=${dn%.ko*}
+      resolve_mod "${dn//-/_}"
+    done
+    mod_order+=("${mod_path[$name]}")
+  }
+  wanted=(kvm kvm_intel virtio_blk ext4)
+  for m in "${RPM_MODS[@]}"; do
+    wanted+=("${m//-/_}")
+  done
+  for m in "${wanted[@]}"; do
+    resolve_mod "$m"
+  done
+
+  gmoddir=$root/lib/modules/$KVER
+  mkdir -p "$gmoddir"
+  : > "$root/vmtest-modules"
+  for mpath in "${mod_order[@]}"; do
+    [[ -f $moddir/$mpath ]] || die "modules.dep points at a missing file: $mpath"
+    dst=$mpath
+    case $dst in
+      *.ko) ;;
+      *.ko.xz|*.ko.gz|*.ko.zst) dst=${dst%.*} ;;
+      *) die "unknown module file type: $mpath" ;;
+    esac
+    mkdir -p "$gmoddir/${dst%/*}"
+    case $mpath in
+      *.xz) xz -dc -- "$moddir/$mpath" > "$gmoddir/$dst" ;;
+      *.gz) gzip -dc -- "$moddir/$mpath" > "$gmoddir/$dst" ;;
+      *.zst) zstd -dc -- "$moddir/$mpath" > "$gmoddir/$dst" ;;
+      *) cp -- "$moddir/$mpath" "$gmoddir/$dst" ;;
+    esac
+    printf '/lib/modules/%s/%s\n' "$KVER" "$dst" >> "$root/vmtest-modules"
+  done
+  echo "$PROG: packed ${#mod_order[@]} modules for $KVER (compression: $compress)"
+  # The dependency files help tests that walk them; module names are
+  # rewritten to the decompressed .ko files packed above.
+  for md in modules.dep modules.symbols modules.alias; do
+    [[ -f $moddir/$md ]] || continue
+    sed -e 's/\.ko\.xz/.ko/g' -e 's/\.ko\.gz/.ko/g' -e 's/\.ko\.zst/.ko/g' \
+      "$moddir/$md" > "$gmoddir/$md"
+  done
+
+  mv "$root/init" "$root/vmtest-test"
+  cat > "$work/vmtest-init.c" <<'EOF'
+/* /init for kernel RPMs: mount the basics, load the modules listed in
+ * /vmtest-modules with init_module(2), then run the test. Module data
+ * must be raw ELF: vmtest decompresses it on the host while packing,
+ * since init_module(2) takes no compressed input. */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static char modbuf[16 << 20];
+
+static void warn(const char *what, const char *arg, int err)
+{
+  fprintf(stderr, "vmtest-init: %s %s: %s\n", what, arg, strerror(err));
+}
+
+int main(void)
+{
+  char path[512];
+  FILE *f;
+  int fd;
+  ssize_t len;
+  char *argv[] = { "/vmtest-test", NULL };
+
+  setvbuf(stdout, NULL, _IONBF, 0);
+  mount("none", "/proc", "proc", 0, "");
+  mount("none", "/sys", "sysfs", 0, "");
+  mount("none", "/dev", "devtmpfs", 0, "");
+
+  f = fopen("/vmtest-modules", "r");
+  if (!f) {
+    warn("cannot open", "/vmtest-modules", errno);
+  } else {
+    while (fgets(path, sizeof(path), f)) {
+      path[strcspn(path, "\n")] = '\0';
+      if (!path[0]) {
+        continue;
+      }
+      fd = open(path, O_RDONLY);
+      if (fd < 0) {
+        warn("cannot open", path, errno);
+        continue;
+      }
+      len = read(fd, modbuf, sizeof(modbuf));
+      close(fd);
+      if (len < 0) {
+        warn("cannot read", path, errno);
+        continue;
+      }
+      if (len == (ssize_t)sizeof(modbuf)) {
+        fprintf(stderr, "vmtest-init: %s: too large for the module buffer\n", path);
+        continue;
+      }
+      if (memcmp(modbuf, "\x7f" "ELF", 4)) {
+        fprintf(stderr, "vmtest-init: %s: not raw ELF, decompression needed\n", path);
+        continue;
+      }
+      if (syscall(SYS_init_module, modbuf, len, "") < 0) {
+        if (errno != EEXIST) {
+          warn("init_module", path, errno);
+        }
+      } else {
+        printf("vmtest-init: loaded %s\n", path);
+      }
+    }
+    fclose(f);
+  }
+
+  execv(argv[0], argv);
+  warn("exec", argv[0], errno);
+  return 1;
+}
+EOF
+  gcc -static -O2 -Wall -o "$root/init" "$work/vmtest-init.c" || die "failed to build the module loader"
 fi
 
 ( cd "$root" && find . | cpio -o -H newc 2>/dev/null | gzip -9 ) > "$work/initramfs.cpio.gz"
