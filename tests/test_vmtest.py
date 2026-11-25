@@ -1,4 +1,5 @@
-"""Initramfs packaging tests; set VMTEST_KERNEL for an additional real VM boot."""
+"""Packaging and launch tests; set VMTEST_KERNEL for additional real VM boots."""
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import termios
 import unittest
 
 
@@ -33,16 +35,28 @@ class VMTestTests(unittest.TestCase):
         self.env["PYTHONNOUSERSITE"] = "1"
         self.env["TMPDIR"] = str(self.directory)
 
-    def run_vmtest(self, source, *options, success=True, live=False):
+    def run_vmtest(self, source, *options, success=True, live=False, terminal=False):
         env = self.env.copy()
         kernel = self.kernel
         if live:
             env["PATH"] = os.environ["PATH"]
             kernel = os.environ["VMTEST_KERNEL"]
+        terminal_options = {}
+        if terminal:
+            master, slave = os.openpty()
+            self.addCleanup(os.close, master)
+            self.addCleanup(os.close, slave)
+
+            def attach_terminal():
+                os.setsid()
+                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+            terminal_options = {"stdin": slave, "preexec_fn": attach_terminal}
         result = subprocess.run(
             [str(VMTEST), "--kern", str(kernel), "--out", str(self.directory / "console.log"),
              "--keep", "--timeout", "30", *map(str, options), str(source)],
             env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
+            **terminal_options,
         )
         if success:
             self.assertEqual(result.returncode, 0, result.stdout)
@@ -51,6 +65,30 @@ class VMTestTests(unittest.TestCase):
         match = re.search(r"build directory kept: (.+)", result.stdout)
         root = Path(match[1]) / "root" if match else None
         return result, root
+
+    def test_qemu_can_configure_controlling_terminal(self):
+        qemu = self.bin / "qemu-system-x86_64"
+        qemu.write_text(
+            f"#!{sys.executable}\n"
+            "import signal, termios\n"
+            "signal.signal(signal.SIGTTOU, signal.SIG_DFL)\n"
+            # Like QEMU's stdio backend, configure the terminal before boot.
+            "termios.tcsetattr(0, termios.TCSANOW, termios.tcgetattr(0))\n"
+            "print('RESULT PASS')\n"
+        )
+        source = self.directory / "test.c"
+        source.write_text("int main(void) { return 0; }\n")
+        result, _ = self.run_vmtest(source, "--timeout", "2", terminal=True)
+        self.assertIn("QEMU exit status 0", result.stdout)
+
+    def test_qemu_timeout_still_works(self):
+        qemu = self.bin / "qemu-system-x86_64"
+        qemu.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+        source = self.directory / "test.c"
+        source.write_text("int main(void) { return 0; }\n")
+        result, _ = self.run_vmtest(source, "--timeout", "1", success=False, terminal=True)
+        self.assertEqual(result.returncode, 124, result.stdout)
+        self.assertIn("timed out after 1s", result.stdout)
 
     def make_python_fixture(self):
         # Spaces exercise shebang relocation and paths passed through the helper.
@@ -206,6 +244,19 @@ class VMTestTests(unittest.TestCase):
         _, root = self.run_vmtest(binary)
         self.assertEqual((root / "init").read_bytes(), binary.read_bytes())
         self.assertTrue(list(root.rglob("libc.so*")))
+
+    @unittest.skipUnless(os.environ.get("VMTEST_KERNEL") and shutil.which("qemu-system-x86_64"),
+                         "set VMTEST_KERNEL to boot a real VM")
+    def test_c_in_real_vm_with_terminal(self):
+        source = self.directory / "test.c"
+        source.write_text(
+            '#include <stdio.h>\n#include <sys/reboot.h>\n'
+            'int main(void) { puts("\\nRESULT PASS"); fflush(stdout); reboot(RB_POWER_OFF); return 0; }\n'
+        )
+        # Silence boot messages and separate the verdict from firmware escapes.
+        result, _ = self.run_vmtest(source, "--append", "quiet", live=True, terminal=True)
+        self.assertIn("QEMU exit status 0", result.stdout)
+        self.assertNotIn("Kernel panic", result.stdout)
 
     @unittest.skipUnless(os.environ.get("VMTEST_KERNEL") and shutil.which("qemu-system-x86_64"),
                          "set VMTEST_KERNEL to boot a real VM")

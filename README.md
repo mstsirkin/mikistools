@@ -207,10 +207,11 @@ from its built-in initramfs, which linux 5.17 and later do, and the
 test must power off on its own; the `--timeout` backstop is 90 seconds
 by default.
 
-Run the packaging tests with
+Run the packaging and launch tests with
 `python3 -m unittest discover -s tests -p test_vmtest.py`.
-Set `VMTEST_KERNEL=/path/to/bzImage` to also boot Python
-tests in QEMU, including virtualenv and native-extension cases.
+Set `VMTEST_KERNEL=/path/to/bzImage` to also boot tests in QEMU,
+including a C test launched from a controlling terminal and Python
+virtualenv and native-extension cases.
 
 ## sashiko-review
 

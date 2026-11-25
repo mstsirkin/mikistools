@@ -963,8 +963,10 @@ else
 fi
 
 echo "$PROG: booting $KERN, log $OUT"
+# Keep QEMU in the foreground process group so its stdio console can
+# configure the terminal without being stopped by job-control signals.
 set +e
-timeout "$TIMEOUT" qemu-system-x86_64 \
+timeout --foreground "$TIMEOUT" qemu-system-x86_64 \
   -kernel "$KERN" \
   -initrd "$work/initramfs.cpio.gz" \
   -append "$append" \
