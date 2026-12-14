@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Upload, list and download PNGs in an OpenAI API project."""
+import argparse
+import png_pack
+import uuid
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+
+def read_key():
+    if os.environ.get("OPENAI_API_KEY"):
+        return os.environ["OPENAI_API_KEY"]
+    with (Path.home() / ".oairc").open(encoding="utf-8-sig") as f:
+        for line in f:
+            name, sep, value = line.partition("=")
+            if sep and name.strip() == "OPENAI_API_KEY":
+                key = value.strip()
+                if len(key) >= 2 and key[0] in ("'", '"') and key[-1] == key[0]:
+                    key = key[1:-1]
+                if key and key.isascii() and all(33 <= ord(c) <= 126 for c in key):
+                    return key
+                break
+    raise SystemExit("Expected OPENAI_API_KEY=your-key in ~/.oairc")
+
+
+def request(key, suffix, data=None, headers=None):
+    req = Request("https://api.openai.com/v1/files" + suffix, data=data, headers=headers or {})
+    req.add_unredirected_header("Authorization", "Bearer " + key)
+    try:
+        return urlopen(req, timeout=120)
+    except HTTPError as exc:
+        with exc:
+            body = exc.read(16384)
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            payload = {}
+        if isinstance(payload, dict):
+            for field in ("error", "detail"):
+                error = payload.get(field)
+                message = error.get("message") if isinstance(error, dict) else error
+                if isinstance(message, str) and message:
+                    # Keep credentials and terminal control characters out of diagnostics.
+                    message = message.replace(key, "[redacted]")
+                    message = "".join(c if c.isprintable() else " " for c in message)
+                    raise SystemExit(f"HTTP {exc.code}: {message}") from None
+        raise
+
+
+def files(key):
+    params = {"limit": 100, "order": "desc"}
+    while True:
+        with request(key, "?" + urlencode(params)) as response:
+            page = json.load(response)
+        yield from page["data"]
+        if not page.get("has_more"):
+            return
+        params["after"] = page["data"][-1]["id"]
+
+
+def basename(item):
+    name = Path(item["filename"].replace("\\", "/")).name
+    return "".join(c if c.isprintable() else "_" for c in name)
+
+
+def select(matches, query, list_only):
+    interactive = sys.stdin.isatty()
+    if not matches:
+        raise SystemExit("No matching files in this project.")
+    if query and len(matches) == 1 and not list_only:
+        return matches[0]
+    for i, item in enumerate(matches, 1):
+        date = datetime.fromtimestamp(item["created_at"], timezone.utc)
+        ident = "  " + item["id"] if list_only or not interactive else ""
+        print(f"{i:4}  {date:%Y-%m-%d %H:%M} UTC  {item['bytes']:>12,} B  "
+              f"{item.get('purpose', 'unknown'):<17}  {basename(item)}{ident}")
+    if list_only or (not interactive and not query):
+        return None
+    if not interactive:
+        raise SystemExit("Multiple matches. Narrow the search or use --id.")
+    try:
+        choice = input("File number (Enter to cancel): ").strip()
+    except EOFError:
+        return None
+    if not choice:
+        return None
+    if not choice.isdecimal() or not 1 <= int(choice) <= len(matches):
+        raise SystemExit("Invalid file number.")
+    return matches[int(choice) - 1]
+
+
+def download(key, item, output, unpack):
+    name = basename(item)
+    if output is None and name in ("", ".", ".."):
+        raise SystemExit("Missing usable filename. Specify -o PATH.")
+    if unpack and output is None:
+        name = name[:-4]
+        if name in ("", ".", ".."):
+            raise SystemExit("Specify an output path with -o.")
+    dest = output or Path(name)
+    if os.path.lexists(dest):
+        raise SystemExit(f"{dest} already exists. Choose another path with -o.")
+    suffix = "/" + quote(item["id"], safe="") + "/content"
+    with request(key, suffix) as response:
+        out = dest.open("xb")
+        try:
+            with out:
+                png_pack.read_png(response, out, extract=unpack)
+                if not unpack and out.tell() != item["bytes"]:
+                    raise SystemExit("Size mismatch. Download discarded.")
+        except BaseException:
+            dest.unlink(missing_ok=True)
+            raise
+    print(f"Saved {dest}")
+
+
+def check_png(path):
+    with path.open("rb") as stream:
+        if stream.read(8) != b"\x89PNG\r\n\x1a\n":
+            raise SystemExit(f"Invalid PNG signature in {path.name}.")
+
+
+def upload(key, path, pack):
+    if not path.is_file() or (not pack and path.suffix.lower() != ".png"):
+        raise SystemExit("Choose a regular PNG or use --pack with a regular file.")
+    if not pack:
+        check_png(path)
+    name = path.name + ".png" if pack else path.name
+    if not path.name.isprintable() or any(c in path.name for c in '"\\'):
+        raise SystemExit("Rename the file to remove quotes, backslashes or control characters.")
+    boundary = uuid.uuid4().hex
+    # Use vision for PNG image uploads. In our tests the content endpoint
+    # refused downloads for both user_data and assistants.
+    prefix = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="purpose"\r\n\r\nvision\r\n'
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+        f'filename="{name}"\r\nContent-Type: image/png\r\n\r\n'
+    ).encode()
+    suffix = f"\r\n--{boundary}--\r\n".encode()
+    original_size = path.stat().st_size
+    size = png_pack.packed_size(original_size) if pack else original_size
+
+    def body():
+        yield prefix
+        with path.open("rb") as src:
+            if pack:
+                yield from png_pack.packed_blocks(src, original_size)
+            else:
+                yield from iter(lambda: src.read(1024 * 1024), b"")
+        yield suffix
+
+    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}",
+               "Content-Length": str(len(prefix) + size + len(suffix))}
+    with request(key, "", data=body(), headers=headers) as response:
+        item = json.load(response)
+    print(f"Uploaded {basename(item)}  {item['id']}")
+    if item["bytes"] != size:
+        raise SystemExit("Server reported a different upload size.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    put = commands.add_parser("upload", help="upload a PNG with purpose vision")
+    put.add_argument("path", type=Path)
+    put.add_argument("--pack", action="store_true", help="stream any file as NAME.png")
+    show = commands.add_parser("list", help="list PNG filenames and IDs")
+    show.add_argument("search", nargs="?", help="part of the filename")
+    get = commands.add_parser("download", help="choose by number, name or ID")
+    target = get.add_mutually_exclusive_group()
+    target.add_argument("search", nargs="?", help="part of the filename")
+    target.add_argument("--id", help="exact file ID")
+    get.add_argument("-o", "--output", type=Path, help="new path to create")
+    get.add_argument("--unpack", action="store_true", help="recover packed data directly")
+    args = parser.parse_args()
+    key = read_key()
+    if args.action == "upload":
+        upload(key, args.path, args.pack)
+        return
+    if args.action == "download" and args.id:
+        with request(key, "/" + quote(args.id, safe="")) as response:
+            item = json.load(response)
+        if not basename(item).lower().endswith(".png"):
+            raise SystemExit("The selected file does not have a .png extension.")
+    else:
+        query = (args.search or "").casefold()
+        matches = [f for f in files(key) if basename(f).lower().endswith(".png")
+                   and query in basename(f).casefold()]
+        if not matches and args.action == "list":
+            return
+        item = select(matches, query, args.action == "list")
+    if item:
+        download(key, item, args.output, args.unpack)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except HTTPError as e:
+        sys.exit(f"HTTP {e.code} {e.reason}")
+    except (OSError, ValueError) as e:
+        sys.exit(str(e))

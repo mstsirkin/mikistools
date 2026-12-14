@@ -228,3 +228,33 @@ When run without a message-id argument, reads an email in mbox format from
 stdin and extracts the Message-ID automatically.
 
 Requires: `curl`, `jq`
+
+## oai-png and png-pack
+
+Use Python 3.8+ and keep `png_pack.py` beside both commands. For OpenAI
+Platform project access, set `OPENAI_API_KEY` in the environment or put
+`OPENAI_API_KEY=your-key-here` in `~/.oairc` with mode 600.
+
+    ./oai-png upload --pack lessons.zip
+    ./oai-png list lessons
+    ./oai-png download --unpack lessons.zip.png -o restored.zip
+
+These flags stream the PNG without creating an intermediate PNG file.
+Both download modes check each PNG chunk's CRC while writing directly
+to the destination. A failed check removes the partial output.
+The remote name adds `.png`. Unpacking removes that suffix by default.
+For ordinary images, use `./oai-png upload photo.png` and
+`./oai-png download photo.png`. Downloads accept a partial name or
+`--id FILE_ID`. Run `./oai-png download` to pick by number in a terminal.
+
+Uploads use the Files API with purpose `vision`, intended for vision
+fine-tuning. This accesses the API project, separate from ChatGPT Library.
+Keep the original. Image processors may discard private PNG chunks.
+Packing provides no encryption. Anyone with the PNG can extract its contents.
+
+For local conversion only, run the following commands.
+
+    ./png-pack pack lessons.zip
+    ./png-pack unpack lessons.zip.png -o restored.zip
+
+Both tools refuse to overwrite existing local files.
