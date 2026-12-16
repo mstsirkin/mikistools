@@ -18,6 +18,14 @@
 # RESULT line: give the console signature of the crash with
 # --pass-regex instead.
 #
+# The guest is x86_64 by default; --arch picks another guest
+# architecture (ppc64le, s390x, riscv64, loongarch64) for TCG boots.
+# .c sources are then built with the <triplet>-gcc cross compiler, and
+# QEMU runs with a per-arch machine, CPU model and console. --kern is
+# passed to QEMU -kernel as is, so give the arch-appropriate image
+# (vmlinux works for pseries/virt; s390x may want the kernel's own
+# image format instead of a plain ELF).
+#
 # Per-test defaults may live in a SOURCE.vmtest file next to the
 # source, one option per line. Command line options are parsed after
 # the file and win. The file may not select the kernel or the log:
@@ -35,7 +43,8 @@ image or guest userspace setup. The initramfs given to QEMU on its command
 line holds the test as /init, the kernel runs it as PID 1, and the
 console is teed to a log.
 
-A SOURCE ending in .c is compiled with gcc -static -O2 -Wall; further
+A SOURCE ending in .c is compiled with gcc -static -O2 -Wall (or, with
+--arch, the <triplet>-gcc cross compiler); further
 .c sources are linked in. Python scripts (.py or a Python shebang)
 are packed with Python 3, its standard library and static imports.
 Other sources are copied to /init as is, for example a static binary.
@@ -52,16 +61,18 @@ packed into the initramfs under the loader's own directory, where the
 guest loader looks without any ld.so.conf.
 
 Options:
-  -k, --kern PATH        kernel bzImage to boot (\$KERN); a directory
-                         holding vmlinuz, or lib/modules/*/vmlinuz, works
-                         too, and so does a kernel RPM file
+  -k, --kern PATH        kernel image to boot (\$KERN): bzImage for
+                         x86_64, vmlinux elsewhere; a directory holding
+                         vmlinuz or vmlinux, or lib/modules/*/vmlinuz,
+                         works too, and so does a kernel RPM file
   -R, --rpm FILE         kernel RPM to boot, repeatable: kernel-core plus
                          kernel-modules RPMs. The bzImage and the modules
                          the guest /init loads are extracted from them;
                          matching kernel-modules RPMs next to the first
                          one are picked up when no module was given
       --rpm-mod NAME     module to load from the RPMs, repeatable
-                         (defaults: kvm kvm-intel virtio_blk ext4)
+                         (defaults: kvm kvm-intel virtio_blk ext4;
+                         kvm kvm-intel only with the x86_64 guest)
       --rootfs-rpm FILE  RPM whose full contents are extracted into the
                          initramfs root filesystem, repeatable: QEMU and
                          its library RPMs, for example. The caller passes
@@ -70,7 +81,7 @@ Options:
                          The guest /init exports LD_LIBRARY_PATH with the
                          extracted library directories, VMTEST_ROOTFS,
                          VMTEST_QEMU, VMTEST_LD_LINUX and VMTEST_OVMF_*
-                         for the test
+                         for the test (the OVMF variables are x86_64 only)
       --rootfs-rpm-dir DIR use every *.rpm in DIR, repeatable; the files
                          are appended in sorted order after any
                          --rootfs-rpm given so far
@@ -78,6 +89,16 @@ Options:
   -t, --timeout SECS     kill QEMU after SECS seconds (default 90)
   -m, --mem MB           guest memory in MB (default 1024)
   -c, --cpus N           guest CPUs (default 2)
+      --arch ARCH        guest architecture (default x86_64): ppc64le,
+                         s390x, riscv64 or loongarch64. .c sources are
+                         built with the <triplet>-gcc cross compiler
+                         (install the gcc-<triplet> package, or pass a
+                         prebuilt static binary as SOURCE), and QEMU
+                         always runs under TCG with a per-arch machine,
+                         CPU model and console. --kern is passed to QEMU
+                         -kernel as is, so give the arch-appropriate
+                         image: vmlinux for pseries/virt, the kernel's
+                         image (bzImage) format for s390x
   -a, --append STR       extra kernel command line, repeatable
   -l, --lib SPEC         shared library for the guest, repeatable:
                          a soname from the linker cache or a path to a
@@ -119,12 +140,16 @@ and files still need --file. Python tests also run as PID 1 and must
 report their RESULT and power off. Shebang flags are replaced by -u
 (unbuffered output); use --python to select a virtualenv's interpreter.
 
-Requires bash, gcc, cpio, gzip, timeout and qemu-system-x86_64; for
---rpm and --rootfs-rpm also rpm2cpio (for --rpm xz or zstd as well);
+Requires bash, gcc, cpio, gzip, timeout and qemu-system-<arch>; with
+--arch also the <triplet>-gcc cross compiler (gcc-<triplet> package),
+unless SOURCE is a prebuilt static binary; for --rpm and --rootfs-rpm
+also rpm2cpio (for --rpm xz or zstd as well);
 for --lib and dynamic binaries also ldd, readelf, ldconfig and realpath.
-Python scripts additionally require Python 3.8 or later on the host.
+Python scripts additionally require Python 3.8 or later on the host,
+and run on the x86_64 guest only.
 Uses KVM with -cpu host when /dev/kvm is writable, otherwise warns and
-falls back to TCG. The test must power the guest off by itself; the
+falls back to TCG; guests selected with --arch always run under TCG.
+The test must power the guest off by itself; the
 timeout is only a backstop. The guest kernel must provide /dev/console
 from its built-in initramfs, which linux 5.17 and later do.
 EOF
@@ -144,6 +169,7 @@ set_defaults() {
   TIMEOUT=90
   MEM=1024
   CPUS=2
+  ARCH=x86_64
   POISON=0
   NO_KVM=0
   KEEP=0
@@ -171,6 +197,7 @@ parse_args() {
       -t|--timeout) (($# >= 2)) || die "option $1 needs a value"; TIMEOUT=$2; shift 2 ;;
       -m|--mem) (($# >= 2)) || die "option $1 needs a value"; MEM=$2; shift 2 ;;
       -c|--cpus) (($# >= 2)) || die "option $1 needs a value"; CPUS=$2; shift 2 ;;
+      --arch) (($# >= 2)) || die "option $1 needs a value"; ARCH=$2; shift 2 ;;
       -a|--append) (($# >= 2)) || die "option $1 needs a value"; APPENDS+=("$2"); shift 2 ;;
       -l|--lib) (($# >= 2)) || die "option $1 needs a value"; LIBS+=("$2"); shift 2 ;;
       -p|--poison) POISON=1; shift ;;
@@ -195,6 +222,10 @@ parse_args() {
 check_args() {
   local s m
   ((${#SRCS[@]})) || die "no source given (try --help)"
+  case $ARCH in
+    x86_64|ppc64le|s390x|riscv64|loongarch64) ;;
+    *) die "unsupported --arch: $ARCH (supported: x86_64 ppc64le s390x riscv64 loongarch64)" ;;
+  esac
   for s in "${SRCS[@]}"; do
     [[ -f $s ]] || die "no such file: $s"
   done
@@ -212,13 +243,20 @@ check_args() {
   done
   if [[ -n $KERN ]]; then
     if [[ -d $KERN ]]; then
-      # A directory holding vmlinuz, or an extracted RPM tree.
+      # A directory holding vmlinuz or vmlinux, or an extracted RPM tree.
       if [[ -r $KERN/vmlinuz ]]; then
         KERN=$KERN/vmlinuz
+      elif [[ -r $KERN/vmlinux ]]; then
+        KERN=$KERN/vmlinux
       else
         ks=("$KERN"/lib/modules/*/vmlinuz)
-        ((${#ks[@]} == 1)) && [[ -r ${ks[0]} ]] || die "no vmlinuz in directory: $KERN"
-        KERN=${ks[0]}
+        if ((${#ks[@]} == 1)) && [[ -r ${ks[0]} ]]; then
+          KERN=${ks[0]}
+        else
+          ks=("$KERN"/lib/modules/*/vmlinux)
+          ((${#ks[@]} == 1)) && [[ -r ${ks[0]} ]] || die "no vmlinuz or vmlinux in directory: $KERN"
+          KERN=${ks[0]}
+        fi
       fi
     fi
     [[ -r $KERN ]] || die "cannot read kernel: $KERN"
@@ -230,6 +268,62 @@ check_args() {
     [[ $m == *:* ]] || die "--map wants TOKEN:RC, got: $m"
     [[ ${m##*:} =~ ^[0-9]+$ ]] || die "--map wants a numeric exit status: $m"
   done
+}
+
+set_arch_defaults() {
+  # Per-architecture QEMU and cross-compiler defaults. A non-x86 guest
+  # has no /dev/kvm on this host, so it always runs under TCG: -cpu
+  # host is meaningless there, and a per-arch CPU model is picked
+  # instead. An empty ARCH_MACHINE or ARCH_CPU means "let QEMU choose".
+  QEMU_ARCH=$ARCH
+  ARCH_MACHINE=
+  ARCH_CPU=
+  CONSOLE=ttyS0
+  CROSS_GCC=
+  CROSS_PKG=
+  case $ARCH in
+    x86_64) ;;
+    ppc64le)
+      QEMU_ARCH=ppc64
+      ARCH_MACHINE=pseries
+      ARCH_CPU=POWER9
+      CONSOLE=hvc0
+      CROSS_GCC=powerpc64le-linux-gnu-gcc
+      CROSS_PKG=gcc-powerpc64le-linux-gnu
+      ;;
+    s390x)
+      ARCH_MACHINE=s390-ccw-virtio
+      # The default CPU model works best under TCG.
+      CONSOLE=ttysclp0
+      CROSS_GCC=s390x-linux-gnu-gcc
+      CROSS_PKG=gcc-s390x-linux-gnu
+      ;;
+    riscv64)
+      ARCH_MACHINE=virt
+      ARCH_CPU=rv64
+      CROSS_GCC=riscv64-linux-gnu-gcc
+      CROSS_PKG=gcc-riscv64-linux-gnu
+      ;;
+    loongarch64)
+      ARCH_MACHINE=virt
+      ARCH_CPU=la464
+      CROSS_GCC=loongarch64-linux-gnu-gcc
+      CROSS_PKG=gcc-loongarch64-linux-gnu
+      ;;
+  esac
+  QEMU_SYSTEM=qemu-system-$QEMU_ARCH
+}
+
+guest_cc() {
+  # Print the compiler for guest binaries: the cross compiler for a
+  # non-x86 guest, gcc otherwise.
+  if [[ $ARCH == x86_64 ]]; then
+    echo gcc
+    return 0
+  fi
+  command -v "$CROSS_GCC" >/dev/null || \
+    die "no $CROSS_GCC for the $ARCH guest: install the $CROSS_PKG package, or pass a prebuilt static binary as SOURCE"
+  command -v "$CROSS_GCC"
 }
 
 split_words() {
@@ -543,6 +637,7 @@ if [[ -n ${SRCS[0]:-} && -f ${SRCS[0]}.vmtest ]]; then
   parse_args "${filt[@]}" "$@"
 fi
 check_args
+set_arch_defaults
 
 src=${SRCS[0]}
 # Recognize Python shebangs, including /usr/bin/env [-S] python3.
@@ -569,6 +664,7 @@ if [[ -z $PYTHON ]]; then
 fi
 if [[ -n $PYTHON ]]; then
   ((${#SRCS[@]} == 1)) || die "Python mode takes one source"
+  [[ $ARCH == x86_64 ]] || die "Python mode requires the x86_64 guest: the host Python is packed as is"
   PYTHON=$(command -v -- "$PYTHON") || die "Python interpreter not found"
 elif ((${#PYTHON_MODULES[@]})); then
   die "--python-module needs a Python source or --python"
@@ -616,12 +712,13 @@ fi
 if [[ -n $PYTHON ]]; then
   pack_python
 elif [[ $src == *.c ]]; then
+  CC=$(guest_cc)
   if ((${#libpaths[@]})); then
-    echo "$PROG: gcc -O2 -Wall -o init ${SRCS[*]} ${libpaths[*]}"
-    gcc -O2 -Wall -o "$root/init" "${SRCS[@]}" "${libpaths[@]}"
+    echo "$PROG: $CC -O2 -Wall -o init ${SRCS[*]} ${libpaths[*]}"
+    "$CC" -O2 -Wall -o "$root/init" "${SRCS[@]}" "${libpaths[@]}"
   else
-    echo "$PROG: gcc -static -O2 -Wall -o init ${SRCS[*]}"
-    gcc -static -O2 -Wall -o "$root/init" "${SRCS[@]}"
+    echo "$PROG: $CC -static -O2 -Wall -o init ${SRCS[*]}"
+    "$CC" -static -O2 -Wall -o "$root/init" "${SRCS[@]}"
   fi
 else
   ((${#SRCS[@]} == 1)) || die "several sources only work when all are .c"
@@ -787,33 +884,47 @@ if ((${#ROOTFS_RPMS[@]})); then
     ldpaths+=("${d#$root}")
   done < <(find "$root" -name '*.so*' -printf '%h\n' 2>/dev/null | sort -u)
   ldlinux=
-  for l in /lib64/ld-linux-x86-64.so.2 /usr/lib64/ld-linux-x86-64.so.2 \
-           /lib/ld-linux-x86-64.so.2 /usr/lib/ld-linux-x86-64.so.2; do
+  case $ARCH in
+    x86_64) lds=(/lib64/ld-linux-x86-64.so.2 /usr/lib64/ld-linux-x86-64.so.2 \
+                 /lib/ld-linux-x86-64.so.2 /usr/lib64/ld-linux-x86-64.so.2) ;;
+    ppc64le) lds=(/lib64/ld64.so.2) ;;
+    s390x) lds=(/lib64/ld64.so.1) ;;
+    riscv64) lds=(/lib/ld-linux-riscv64-lp64d.so.1 /lib64/ld-linux-riscv64-lp64d.so.1) ;;
+    loongarch64) lds=(/lib64/ld-linux-loongarch64-lp64d.so.1 /lib/ld-linux-loongarch64-lp64d.so.1) ;;
+  esac
+  for l in "${lds[@]}"; do
     if [[ -e $root$l ]]; then
       ldlinux=$l
       break
     fi
   done
   gqemu=
-  for q in /usr/libexec/qemu-kvm /usr/bin/qemu-kvm /usr/bin/qemu-system-x86_64; do
+  if [[ $ARCH == x86_64 ]]; then
+    gqemus=(/usr/libexec/qemu-kvm /usr/bin/qemu-kvm /usr/bin/qemu-system-x86_64)
+  else
+    gqemus=(/usr/bin/qemu-system-$QEMU_ARCH)
+  fi
+  for q in "${gqemus[@]}"; do
     if [[ -x $root$q ]]; then
       gqemu=$q
       break
     fi
   done
   ovmf_code= ovmf_vars=
-  for o in /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/qemu/OVMF_CODE.fd; do
-    if [[ -f $root$o ]]; then
-      ovmf_code=$o
-      break
-    fi
-  done
-  for o in /usr/share/edk2/ovmf/OVMF_VARS.fd /usr/share/qemu/OVMF_VARS.fd; do
-    if [[ -f $root$o ]]; then
-      ovmf_vars=$o
-      break
-    fi
-  done
+  if [[ $ARCH == x86_64 ]]; then
+    for o in /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/qemu/OVMF_CODE.fd; do
+      if [[ -f $root$o ]]; then
+        ovmf_code=$o
+        break
+      fi
+    done
+    for o in /usr/share/edk2/ovmf/OVMF_VARS.fd /usr/share/qemu/OVMF_VARS.fd; do
+      if [[ -f $root$o ]]; then
+        ovmf_vars=$o
+        break
+      fi
+    done
+  fi
   {
     if ((${#ldpaths[@]})); then
       printf 'LD_LIBRARY_PATH=%s\n' "$(IFS=:; printf '%s' "${ldpaths[*]}")"
@@ -865,15 +976,16 @@ if ((${#RPMS[@]} + ${#ROOTFS_RPMS[@]})); then
     KVER=${ks[0]##*/}
     moddir=$xdir/lib/modules/$KVER
     bz=
-    for c in "$moddir/vmlinuz" "$xdir/boot/vmlinuz-$KVER"; do
+    for c in "$moddir/vmlinuz" "$xdir/boot/vmlinuz-$KVER" \
+             "$moddir/vmlinux" "$xdir/boot/vmlinux-$KVER"; do
       if [[ -r $c ]]; then
         bz=$c
         break
       fi
     done
-    [[ -n $bz ]] || die "no bzImage (vmlinuz) for $KVER in the RPMs"
+    [[ -n $bz ]] || die "no kernel image (vmlinuz or vmlinux) for $KVER in the RPMs"
     KERN=$bz
-    echo "$PROG: kernel $KVER from the RPMs, bzImage $KERN"
+    echo "$PROG: kernel $KVER from the RPMs, image $KERN"
 
     # init_module(2) wants raw ELF module data, so whatever compression
     # CONFIG_MODULE_COMPRESS picked is undone on the host while packing.
@@ -918,7 +1030,13 @@ if ((${#RPMS[@]} + ${#ROOTFS_RPMS[@]})); then
       done
       mod_order+=("${mod_path[$name]}")
     }
-    wanted=(kvm kvm_intel virtio_blk ext4)
+    if [[ $ARCH == x86_64 ]]; then
+      wanted=(kvm kvm_intel virtio_blk ext4)
+    else
+      # No KVM for a foreign-architecture guest on this host; kvm for
+      # the guest itself, when wanted, comes via --rpm-mod.
+      wanted=(virtio_blk ext4)
+    fi
     for m in "${RPM_MODS[@]}"; do
       wanted+=("${m//-/_}")
     done
@@ -1062,12 +1180,13 @@ int main(void)
   return 1;
 }
 EOF
-  gcc -static -O2 -Wall -o "$root/init" "$work/vmtest-init.c" || die "failed to build the module loader"
+  CC=$(guest_cc)
+  "$CC" -static -O2 -Wall -o "$root/init" "$work/vmtest-init.c" || die "failed to build the module loader"
 fi
 
 ( cd "$root" && find . | cpio -o -H newc 2>/dev/null | gzip -9 ) > "$work/initramfs.cpio.gz"
 
-append="console=ttyS0 panic=-1"
+append="console=$CONSOLE panic=-1"
 if ((POISON)); then
   append="$append slub_debug=P init_on_alloc=0 init_on_free=0"
 fi
@@ -1076,24 +1195,30 @@ for a in "${APPENDS[@]}"; do
 done
 
 kvm=()
-if ((NO_KVM)); then
+cpu=()
+if [[ $ARCH != x86_64 ]]; then
+  # A foreign-architecture guest has no /dev/kvm on this host: always TCG.
+  [[ -n $ARCH_CPU ]] && cpu=(-cpu "$ARCH_CPU")
+elif ((NO_KVM)); then
   :
 elif [[ -w /dev/kvm ]]; then
   kvm=(-enable-kvm -cpu host)
 else
   echo "$PROG: warning: /dev/kvm not writable, using TCG (slow)" >&2
 fi
+machine=()
+[[ -n $ARCH_MACHINE ]] && machine=(-M "$ARCH_MACHINE")
 
 echo "$PROG: booting $KERN, log $OUT"
 # Keep QEMU in the foreground process group so its stdio console can
 # configure the terminal without being stopped by job-control signals.
 set +e
-timeout --foreground "$TIMEOUT" qemu-system-x86_64 \
+timeout --foreground "$TIMEOUT" "$QEMU_SYSTEM" \
   -kernel "$KERN" \
   -initrd "$work/initramfs.cpio.gz" \
   -append "$append" \
   -nographic -no-reboot -m "$MEM" -smp "$CPUS" \
-  "${kvm[@]}" ${QEMU_EXTRA[@]+"${QEMU_EXTRA[@]}"} 2>&1 | tee "$OUT"
+  "${machine[@]}" "${cpu[@]}" "${kvm[@]}" ${QEMU_EXTRA[@]+"${QEMU_EXTRA[@]}"} 2>&1 | tee "$OUT"
 qrc=${PIPESTATUS[0]}
 set -e
 echo "$PROG: QEMU exit status $qrc"
