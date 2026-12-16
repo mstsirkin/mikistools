@@ -1,0 +1,61 @@
+#!/usr/bin/bash
+set -eu
+if (( $# > 1 )) || [[ $# == 1 && $1 != --uninstall ]]; then
+    echo "Usage: $0 [--uninstall]" >&2
+    exit 2
+fi
+cd -- "$(dirname -- "$(realpath "$0")")"
+if (( EUID == 0 )); then
+    if [[ ${1-} == --uninstall ]]; then
+        if [[ -x /usr/local/bin/camera ]]; then
+            /usr/local/bin/camera on ||
+                echo "Could not restore camera access. Reconnect it or reboot after removal." >&2
+        fi
+        # systemd-run assigns random names. Only stop our expiry timers.
+        timers=$(systemctl list-units --type=timer --no-legend --plain 'run-*.timer')
+        while read -r timer _; do
+            [[ -n $timer ]] || continue
+            command=$(systemctl show -p ExecStart --value "${timer%.timer}.service") || continue
+            if [[ $command == '{ path=/usr/local/bin/camera ; argv[]=/usr/local/bin/camera expire '* ]]; then
+                systemctl stop "$timer"
+            fi
+        done <<< "$timers"
+        rm -f /etc/udev/rules.d/10-mikistools-camera.rules
+        udevadm control --reload
+        rm -f /usr/local/bin/camera /run/mikistools-camera
+        exit
+    fi
+    install -o root -g root -m 755 camera /usr/local/bin/camera
+    install -o root -g root -m 644 10-mikistools-camera.rules /etc/udev/rules.d/
+    restorecon /usr/local/bin/camera /etc/udev/rules.d/10-mikistools-camera.rules
+    udevadm control --reload
+    /usr/local/bin/camera off
+    exit
+fi
+
+pkexec "$PWD/camera-install" "$@"
+autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+key='/commands/custom/<Primary><Alt>c'
+tray='^/usr/bin/python3 -I /usr/local/bin/camera tray$'
+if [[ ${1-} == --uninstall ]]; then
+    pkill -u "$UID" -f "$tray" || [[ $? == 1 ]]
+    rm -f "$autostart/mikistools-camera.desktop"
+    if [[ $(xfconf-query -c xfce4-keyboard-shortcuts -p "$key" 2>/dev/null) == '/usr/local/bin/camera toggle' ]]; then
+        xfconf-query -c xfce4-keyboard-shortcuts -p "$key" -r
+    fi
+    exit 0
+fi
+mkdir -p "$autostart"
+cat > "$autostart/mikistools-camera.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Integrated camera
+Exec=/usr/local/bin/camera tray
+OnlyShowIn=XFCE;
+EOF
+if ! xfconf-query -c xfce4-keyboard-shortcuts -p "$key" >/dev/null 2>&1; then
+    xfconf-query -c xfce4-keyboard-shortcuts -p "$key" -n -t string -s '/usr/local/bin/camera toggle'
+fi
+if ! pgrep -u "$UID" -f "$tray" >/dev/null; then
+    systemd-run --user --collect /usr/local/bin/camera tray
+fi

@@ -1,0 +1,135 @@
+#!/usr/bin/python3 -I
+"""Control the ThinkPad's shared RGB and infrared USB camera."""
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+PROGRAM = "/usr/local/bin/camera"
+USB = Path("/sys/bus/usb/devices")
+STATE = Path("/run/mikistools-camera")
+
+
+def device():
+    matches = []
+    for path in USB.glob("[0-9]*-*"):
+        if ":" in path.name:
+            continue
+        try:
+            if ((path / "idVendor").read_text().strip() == "30c9" and
+                    (path / "idProduct").read_text().strip() == "005f"):
+                matches.append(path / "authorized")
+        except FileNotFoundError:
+            continue
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected one 30c9:005f camera, found {len(matches)}")
+    return matches[0]
+
+
+def status():
+    return {"1": "on", "0": "off"}.get(device().read_text().strip(), "unknown")
+
+
+def change(action, minutes=None):
+    # Serialize toggles and timer callbacks. An old timer must never turn
+    # off a later session, even if it fires while that session is starting.
+    with STATE.open("a+") as state:
+        fcntl.flock(state, fcntl.LOCK_EX)
+        state.seek(0)
+        if action == "expire":
+            if state.read() != str(minutes):
+                return
+            action = "off"
+            minutes = None
+        path = device()
+        current = path.read_text().strip()
+        if action == "toggle":
+            action = "on" if current == "0" else "off"
+        deadline = ""
+        if minutes:
+            deadline = str(int(time.time()) + minutes * 60)
+            subprocess.run([
+                "/usr/bin/systemd-run", "--quiet", "--collect",
+                "--on-calendar=@" + deadline, "--timer-property=AccuracySec=1s",
+                PROGRAM, "expire", deadline,
+            ], check=True)
+        target = "1" if action == "on" else "0"
+        if current != target:
+            path.write_text(target)
+        if path.read_text().strip() != target:
+            raise RuntimeError("USB authorization change failed")
+        state.truncate(0)
+        state.write(deadline)
+        state.flush()
+
+
+def tray():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import GLib, Gtk
+
+    icon = Gtk.StatusIcon()
+    icon.set_title("Integrated camera")
+    icons = {"on": "camera-video-symbolic", "off": "camera-disabled-symbolic",
+             "unknown": "dialog-warning"}
+    previous = None
+    child = None
+
+    def refresh():
+        nonlocal previous, child
+        if child and child.poll() is not None:
+            if child.returncode:
+                subprocess.Popen(["notify-send", "Camera", "Change cancelled or failed"])
+            child = None
+        try:
+            value = status()
+        except (OSError, RuntimeError):
+            value = "unknown"
+        if value != previous:
+            icon.set_from_icon_name(icons[value])
+            icon.set_tooltip_text(f"Integrated camera {value} · Click to toggle (Ctrl+Alt+C)")
+            previous = value
+        return True
+
+    def toggle(_icon):
+        nonlocal child
+        if child is None:
+            child = subprocess.Popen([PROGRAM, "toggle"])
+
+    icon.connect("activate", toggle)
+    refresh()
+    icon.set_visible(True)
+    GLib.timeout_add_seconds(2, refresh)
+    Gtk.main()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", nargs="?", default="status",
+                        metavar="{status,on,off,toggle,tray}")
+    parser.add_argument("minutes", nargs="?", type=int)
+    args = parser.parse_args()
+    if args.action == "expire" and os.geteuid() == 0 and args.minutes:
+        change("expire", args.minutes)
+        return
+    if args.action not in ("on", "off", "toggle", "status", "tray"):
+        parser.error("invalid action")
+    if args.minutes is not None and (args.action != "on" or not 1 <= args.minutes <= 525600):
+        parser.error("use camera on MINUTES (1 to 525600)")
+    if args.action == "tray":
+        return tray()
+    if args.action != "status":
+        if os.geteuid():
+            os.execv("/usr/bin/pkexec", ["pkexec", PROGRAM, *sys.argv[1:]])
+        change(args.action, args.minutes)
+    print(status())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        sys.exit(f"camera: {error}")

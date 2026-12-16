@@ -1,0 +1,2 @@
+# Block both integrated camera streams on USB enumeration.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="30c9", ATTR{idProduct}=="005f", ATTR{authorized}="0"

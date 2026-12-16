@@ -1,5 +1,42 @@
 A collection of small scripts for development
 
+## camera
+
+Control the ThinkPad X1 Carbon Gen 13 integrated RGB and IR cameras together
+on Fedora XFCE. Run `./camera-install` from your desktop as your regular user
+and approve the system prompt. Installation immediately disconnects the
+camera system-wide, including any active calls. Run it again after updates.
+
+```bash
+camera status     # on or off, independent of whether anyone is recording
+camera on         # enable and cancel any previous deadline
+camera on 60      # enable for 60 minutes
+camera off        # disconnect now
+camera toggle     # same as Ctrl+Alt+C or clicking the tray camera
+```
+
+Changes use polkit authentication. In a terminal you can also run
+`sudo camera on 60`. The XFCE tray icon updates every two seconds.
+If Ctrl+Alt+C already has a custom command, the installer leaves it alone.
+
+The installer copies `camera` to `/usr/local/bin` and installs
+`10-mikistools-camera.rules` in `/etc/udev/rules.d`. The rule deauthorizes
+USB device `30c9:005f` whenever udev sees it added, including at boot.
+Reconnecting the device can therefore end an enabled session early.
+The CLI requires exactly one match. The systemd timer uses wall-clock time
+and runs after resume if its deadline passed while asleep. Superseded
+timers do nothing when they fire. Apps may need to reopen the camera.
+
+This setting affects all users. Administrators can reverse it. The udev
+rule runs after enumeration, so use the physical shutter if you need
+coverage during early boot. Requires Python 3, GTK 3 with PyGObject,
+systemd, udev, polkit, restorecon, procps-ng, notify-send and XFCE on X11.
+
+Run `./camera-install --uninstall` as your regular desktop user and approve
+the prompt to restore camera access, stop pending camera timers, remove the
+boot rule and command, and close the tray icon. This also removes the
+autostart entry and clears Ctrl+Alt+C only if it still runs the camera toggle.
+
 ## nordproxy
 
 Run a command through a random NordVPN SOCKS5 proxy:
