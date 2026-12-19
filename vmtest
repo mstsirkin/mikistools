@@ -90,7 +90,8 @@ Options:
   -m, --mem MB           guest memory in MB (default 1024)
   -c, --cpus N           guest CPUs (default 2)
       --arch ARCH        guest architecture (default x86_64): ppc64le,
-                         s390x, riscv64 or loongarch64. .c sources are
+                         s390x, riscv64, loongarch64 or mips64el.
+                         .c sources are
                          built with the <triplet>-gcc cross compiler
                          (install the gcc-<triplet> package, or pass a
                          prebuilt static binary as SOURCE), and QEMU
@@ -223,8 +224,8 @@ check_args() {
   local s m
   ((${#SRCS[@]})) || die "no source given (try --help)"
   case $ARCH in
-    x86_64|ppc64le|s390x|riscv64|loongarch64) ;;
-    *) die "unsupported --arch: $ARCH (supported: x86_64 ppc64le s390x riscv64 loongarch64)" ;;
+    x86_64|ppc64le|s390x|riscv64|loongarch64|mips64el) ;;
+    *) die "unsupported --arch: $ARCH (supported: x86_64 ppc64le s390x riscv64 loongarch64 mips64el)" ;;
   esac
   for s in "${SRCS[@]}"; do
     [[ -f $s ]] || die "no such file: $s"
@@ -309,6 +310,13 @@ set_arch_defaults() {
       ARCH_CPU=la464
       CROSS_GCC=loongarch64-linux-gnu-gcc
       CROSS_PKG=gcc-loongarch64-linux-gnu
+      ;;
+    mips64el)
+      ARCH_MACHINE=malta
+      # VZ module emulation: required for the nested-KVM tests.
+      ARCH_CPU=I6400,vz=on
+      CROSS_GCC=mips64el-buildroot-linux-gnu-gcc
+      CROSS_PKG=binutils-mips64el-linux-gnuabi64
       ;;
   esac
   QEMU_SYSTEM=qemu-system-$QEMU_ARCH
